@@ -9,6 +9,7 @@ Built with the Python standard library only. No packages to install.
 - Python 3.8 or newer on macOS or Linux (the program uses `curses` from the standard library)
 - A terminal of at least 56 columns by 18 rows
 - For audio, one of `afplay` (macOS), `paplay`, `aplay`, or `ffplay`
+- For MP3 recording, `ffmpeg` or `lame`
 
 ## Install
 
@@ -37,6 +38,7 @@ python3 piano.py --no-sound
 | --- | --- |
 | Numpad `1` to `0` | Play a note |
 | Top-row number keys | Play the same notes, useful when the numpad is not detected |
+| `r` | Start or stop recording |
 | `q` or `Esc` | Quit |
 
 ### Note map
@@ -56,11 +58,26 @@ python3 piano.py --no-sound
 
 Pressing a key again before the previous note has faded retriggers it, so notes can overlap. Holding a key relies on the terminal's key repeat.
 
+## Recording
+
+Press `r` to start recording and `r` again to save. The footer shows a red REC marker with the elapsed time while a take is active. Quitting during a take saves it before the program exits.
+
+Files are written to `~/Music/tui-piano/` by default, named `piano-YYYYMMDD-HHMMSS.mp3` in local time. A numeric suffix is added if a file with the same name already exists. Use `--record-dir` to write to another directory:
+
+```sh
+python3 piano.py --record-dir ~/Desktop/takes
+```
+
+A take contains the notes triggered while recording, mixed with the same timing as playback. Notes that were already ringing when recording started are not included. Recording works with or without `--no-sound`. The mix is rendered after the take stops, so saving can take a moment for long recordings. Levels are reduced only when the summed notes would clip. Empty takes are discarded.
+
+The output is a mono MP3 at 44.1 kHz, encoded with `ffmpeg` when available and `lame` otherwise. If neither encoder is installed, the program reports the problem and does not start a take.
+
 ## Options
 
 | Option | Effect |
 | --- | --- |
 | `--no-sound` | Draw the interface and handle input without starting audio |
+| `--record-dir=PATH` | Directory for recorded MP3 files, default `~/Music/tui-piano` |
 | `--frames=N` | Exit after `N` frames, used for smoke tests |
 | `-h`, `--help` | Print usage |
 
@@ -91,6 +108,14 @@ If the list is empty, install one of them. On Debian-based systems, `pulseaudio-
 ### The numpad moves the cursor
 
 NumLock is off, or the terminal is in application keypad mode. Turn NumLock on or use the top-row number keys.
+
+### Recording does not start
+
+The interface reports `recording needs ffmpeg or lame` when neither encoder is installed. Install one of them and restart the program so the check runs again:
+
+```sh
+command -v ffmpeg lame
+```
 
 ### The interface does not fit
 

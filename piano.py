@@ -121,8 +121,6 @@ class Sound:
                 self.status = "no audio player"
 
     def prepare(self):
-        if self.mute or not self.cmd:
-            return
         cache = os.path.join(tempfile.gettempdir(), "tui-piano-cache-v1")
         os.makedirs(cache, exist_ok=True)
         todo = []
@@ -137,7 +135,6 @@ class Sound:
             print("♪ tuning %d notes (first run only)..." % len(todo), flush=True)
             for freq, path in todo:
                 render_wav(freq, path)
-        self.status = "audio: %s" % self.cmd[0]
 
     def play(self, index):
         if not self.cmd:
@@ -174,6 +171,149 @@ class Sound:
         self.procs.clear()
 
 
+def find_mp3_encoder():
+    if shutil.which("ffmpeg"):
+        return "ffmpeg"
+    if shutil.which("lame"):
+        return "lame"
+    return None
+
+
+def default_record_dir():
+    return os.path.join(os.path.expanduser("~"), "Music", "tui-piano")
+
+
+def clock_text(seconds):
+    total = int(max(0.0, seconds))
+    return "%d:%02d" % (total // 60, total % 60)
+
+
+def short_path(path):
+    home = os.path.expanduser("~")
+    if path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+class Recorder:
+    """Collect note events, then mix them into one MP3 on stop."""
+
+    def __init__(self, sound, directory=None):
+        self.sound = sound
+        default = default_record_dir()
+        self.directory = os.path.abspath(os.path.expanduser(directory or default))
+        self.encoder = find_mp3_encoder()
+        self.active = False
+        self.started = 0.0
+        self.events = []
+
+    def start(self, now):
+        self.events = []
+        self.started = now
+        self.active = True
+
+    def add(self, index, now):
+        if self.active:
+            self.events.append((max(0.0, now - self.started), index))
+
+    def elapsed(self, now):
+        return now - self.started if self.active else 0.0
+
+    def stop(self, now):
+        """Stop the take, render it, and return (path, error)."""
+        self.active = False
+        if not self.events:
+            return None, "nothing recorded"
+        if not self.encoder:
+            return None, "recording needs ffmpeg or lame"
+        take_seconds = max(0.0, now - self.started)
+        try:
+            return self._render(take_seconds), None
+        except (KeyError, OSError, wave.Error, subprocess.SubprocessError) as exc:
+            return None, "could not save recording: %s" % exc
+
+    def _render(self, take_seconds):
+        sources = {}
+        for index, path in self.sound.files.items():
+            with wave.open(path, "rb") as wav:
+                pcm = array.array("h")
+                pcm.frombytes(wav.readframes(wav.getnframes()))
+            sources[index] = pcm
+
+        last_event = max(offset for offset, _index in self.events)
+        duration = max(take_seconds, last_event + NOTE_SECONDS) + 0.2
+        total = int(duration * SAMPLE_RATE) + 1
+        mix = array.array("f", bytes(4 * total))
+
+        for offset, index in self.events:
+            pcm = sources[index]
+            start = int(offset * SAMPLE_RATE)
+            end = min(start + len(pcm), total)
+            for pos in range(start, end):
+                mix[pos] += pcm[pos - start] / 32768.0
+
+        peak = 0.0
+        for value in mix:
+            magnitude = abs(value)
+            if magnitude > peak:
+                peak = magnitude
+        scale = 0.9 / peak if peak > 1.0 else 1.0
+
+        pcm = array.array(
+            "h",
+            (
+                int(max(-32768.0, min(32767.0, value * scale * 32767.0)))
+                for value in mix
+            ),
+        )
+
+        os.makedirs(self.directory, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        base = os.path.join(self.directory, "piano-%s" % stamp)
+        target = base + ".mp3"
+        suffix = 2
+        while os.path.exists(target):
+            target = "%s-%d.mp3" % (base, suffix)
+            suffix += 1
+
+        fd, wav_path = tempfile.mkstemp(prefix="tui-piano-", suffix=".wav")
+        os.close(fd)
+        try:
+            with wave.open(wav_path, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(SAMPLE_RATE)
+                wav.writeframes(pcm.tobytes())
+
+            if self.encoder == "ffmpeg":
+                command = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", wav_path, "-codec:a", "libmp3lame", "-q:a", "2",
+                    "-ar", "44100", "-ac", "1", target,
+                ]
+            else:
+                command = [
+                    "lame", "--silent", "-V", "2", "--resample", "44.1",
+                    wav_path, target,
+                ]
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=180
+            )
+            if result.returncode != 0 or not os.path.exists(target):
+                lines = (result.stderr or "encoder failed").strip().splitlines()
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+                raise OSError(lines[-1] if lines else "encoder failed")
+        finally:
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
+        return target
+
+
 # ---------------------------------------------------------------------------
 # Screen helpers
 # ---------------------------------------------------------------------------
@@ -201,7 +341,7 @@ def center_x(width, text):
 
 
 class App:
-    def __init__(self, screen, sound, max_frames=0):
+    def __init__(self, screen, sound, max_frames=0, record_dir=None):
         self.screen = screen
         self.sound = sound
         self.max_frames = max_frames
@@ -211,6 +351,11 @@ class App:
         self.plays = 0
         self.frames = 0
         self.colors = False
+        self.recorder = Recorder(sound, record_dir)
+        self.notice = ""
+        self.notice_tone = 3
+        self.notice_until = 0.0
+        self.exit_message = ""
         self._setup_colors()
 
     # -- colors -------------------------------------------------------------
@@ -235,6 +380,7 @@ class App:
                     6: (213, default),  # pink
                     7: (114, default),  # green
                     8: (102, 255),   # gray label on white
+                    9: (203, default),  # red recording marker
                 }
             else:
                 spec = {
@@ -246,6 +392,7 @@ class App:
                     6: (curses.COLOR_MAGENTA, default),
                     7: (curses.COLOR_GREEN, default),
                     8: (curses.COLOR_BLACK, curses.COLOR_WHITE),
+                    9: (curses.COLOR_RED, default),
                 }
             for pair, (fg, bg) in spec.items():
                 try:
@@ -303,7 +450,8 @@ class App:
             self._draw_scope(scope_top, w, now)
         self._draw_status(kb_top - 1, w)
         self._draw_keys(kb_top, left, cell, key_h, now)
-        self._draw_footer(h, w)
+        self._draw_footer(h, w, now)
+        self._draw_notice(h, w, now)
 
     def _center(self, row, text, attr, width=None):
         if width is None:
@@ -320,9 +468,9 @@ class App:
         title = "♬   T U I   P I A N O   ♬"
         self._center(1, title, self.pair(3, curses.A_BOLD), w)
         if w >= 64:
-            sub = "C major  ·  numpad 1-0  ·  hold to ring  ·  q quits"
+            sub = "C major  ·  numpad 1-0  ·  r records  ·  q quits"
         else:
-            sub = "C major  ·  numpad 1-0  ·  q quits"
+            sub = "numpad 1-0  ·  r rec  ·  q quits"
         self._center(2, sub, self.pair(4, curses.A_DIM), w)
 
     def _draw_rule(self, row, w):
@@ -429,17 +577,37 @@ class App:
             for row in range(black_h):
                 put(screen, top + row, x, block, attr)
 
-    def _draw_footer(self, h, w):
+    def _draw_footer(self, h, w, now):
         left_text = " ♪ %s " % self.sound.status
         put(self.screen, h - 1, 1, left_text, self.pair(4, curses.A_DIM))
-        right_text = "%d notes " % self.plays
+        if self.recorder.active:
+            right_text = "● REC %s " % clock_text(self.recorder.elapsed(now))
+            right_attr = self.pair(9, curses.A_BOLD)
+            if not self.colors:
+                right_attr = curses.A_REVERSE | curses.A_BOLD
+        else:
+            right_text = "%d notes " % self.plays
+            right_attr = self.pair(4, curses.A_DIM)
         put(
             self.screen,
             h - 1,
             max(0, w - len(right_text) - 1),
             right_text,
-            self.pair(4, curses.A_DIM),
+            right_attr,
         )
+
+    def _draw_notice(self, h, w, now):
+        if not self.notice or now >= self.notice_until:
+            return
+        text = self.notice
+        if len(text) > w - 2:
+            text = text[: max(1, w - 5)] + "..."
+        self._center(h - 2, text, self.pair(self.notice_tone, curses.A_BOLD), w)
+
+    def set_notice(self, text, tone=3, seconds=7.0):
+        self.notice = text
+        self.notice_tone = tone
+        self.notice_until = time.time() + seconds
 
     # -- input --------------------------------------------------------------
 
@@ -451,9 +619,29 @@ class App:
             return False
         if ch == 27:
             return self.screen.getch() != -1
+        if ch in (ord("r"), ord("R")):
+            self.toggle_recording(now)
+            return True
         if 48 <= ch <= 57:
             self.hit(chr(ch), now)
         return True
+
+    def toggle_recording(self, now):
+        if self.recorder.active:
+            self.set_notice("saving recording...", 3, 30)
+            self.draw()
+            self.screen.refresh()
+            path, error = self.recorder.stop(time.time())
+            if error:
+                self.set_notice(error, 6)
+            else:
+                self.set_notice("saved %s" % short_path(path), 7, 8)
+        else:
+            if not self.recorder.encoder:
+                self.set_notice("recording needs ffmpeg or lame", 6)
+                return
+            self.recorder.start(now)
+            self.set_notice("recording, press r to save", 3, 2.5)
 
     def hit(self, label, now):
         index = KEY_TO_INDEX.get(label)
@@ -465,6 +653,7 @@ class App:
         self.pressed[index] = now + 0.17
         self.active[index] = now
         self.plays += 1
+        self.recorder.add(index, now)
         self.sound.play(index)
 
     def run(self):
@@ -486,19 +675,29 @@ class App:
             self.frames += 1
             if not alive or (self.max_frames and self.frames >= self.max_frames):
                 break
+        if self.recorder.active:
+            self.set_notice("saving recording...", 3, 30)
+            self.draw()
+            self.screen.refresh()
+            path, error = self.recorder.stop(time.time())
+            self.exit_message = ("saved %s" % path) if path else (error or "")
 
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
-USAGE = "usage: python3 piano.py [--no-sound] [--frames=N]"
+USAGE = "usage: python3 piano.py [--no-sound] [--frames=N] [--record-dir=PATH]"
 
 
 def main(argv):
     mute = False
     max_frames = 0
-    for arg in argv[1:]:
+    record_dir = None
+    args = list(argv[1:])
+    index = 0
+    while index < len(args):
+        arg = args[index]
         if arg == "--no-sound":
             mute = True
         elif arg.startswith("--frames="):
@@ -506,6 +705,14 @@ def main(argv):
                 max_frames = int(arg.split("=", 1)[1])
             except ValueError:
                 max_frames = 0
+        elif arg == "--record-dir":
+            index += 1
+            if index >= len(args):
+                print("--record-dir needs a path", file=sys.stderr)
+                return 2
+            record_dir = args[index]
+        elif arg.startswith("--record-dir="):
+            record_dir = arg.split("=", 1)[1]
         elif arg in ("-h", "--help"):
             print(USAGE)
             return 0
@@ -513,6 +720,7 @@ def main(argv):
             print("unknown option: %s" % arg, file=sys.stderr)
             print(USAGE)
             return 2
+        index += 1
 
     sound = Sound(mute)
     try:
@@ -527,12 +735,23 @@ def main(argv):
         sound.close()
         return 1
 
+    holder = {}
+
+    def _run(screen):
+        app = App(screen, sound, max_frames, record_dir)
+        holder["app"] = app
+        app.run()
+
     try:
-        curses.wrapper(lambda screen: App(screen, sound, max_frames).run())
+        curses.wrapper(_run)
     except KeyboardInterrupt:
         pass
     finally:
         sound.close()
+
+    app = holder.get("app")
+    if app and app.exit_message:
+        print(app.exit_message)
     print("♪ bye")
     return 0
 
