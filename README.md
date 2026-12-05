@@ -134,3 +134,7 @@ python3 piano.py --no-sound --frames=60
 ```
 
 The whole application lives in `piano.py`. Layout is recalculated on every frame, and colors fall back to reverse video when the terminal reports no color support.
+
+## Credits
+
+Built by [awpetrik](https://github.com/awpetrik). Source, issues and releases: [github.com/awpetrik/tui-piano](https://github.com/awpetrik/tui-piano).

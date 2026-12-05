@@ -25,6 +25,9 @@ SAMPLE_RATE = 24000
 NOTE_SECONDS = 1.8
 HOLD_GATE = 0.2
 KITTY_FLAGS = 0b1011
+AUTHOR = "awpetrik"
+REPO_URL = "https://github.com/awpetrik/tui-piano"
+CREDIT = "by %s  ·  %s" % (AUTHOR, REPO_URL.split("://", 1)[1])
 TABLE_BITS = 12
 TABLE_SIZE = 1 << TABLE_BITS
 SINE = [math.sin(2.0 * math.pi * i / TABLE_SIZE) for i in range(TABLE_SIZE)]
@@ -476,6 +479,7 @@ class App:
         else:
             sub = "numpad 1-0  ·  r rec  ·  q quits"
         self._center(2, sub, self.pair(4, curses.A_DIM), w)
+        self._center(3, CREDIT, self.pair(4, curses.A_DIM), w)
 
     def _draw_rule(self, row, w):
         width = min(72, max(10, w - 12))
@@ -835,7 +839,10 @@ class App:
 # Entry point
 # ---------------------------------------------------------------------------
 
-USAGE = "usage: python3 piano.py [--no-sound] [--frames=N] [--record-dir=PATH]"
+USAGE = (
+    "usage: python3 piano.py [--no-sound] [--frames=N] [--record-dir=PATH]\n"
+    "source: %s" % REPO_URL
+)
 
 
 def main(argv):
