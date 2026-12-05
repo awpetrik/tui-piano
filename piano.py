@@ -13,6 +13,7 @@ import curses
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,8 @@ import wave
 
 SAMPLE_RATE = 24000
 NOTE_SECONDS = 1.8
+HOLD_GATE = 0.2
+KITTY_FLAGS = 0b1011
 TABLE_BITS = 12
 TABLE_SIZE = 1 << TABLE_BITS
 SINE = [math.sin(2.0 * math.pi * i / TABLE_SIZE) for i in range(TABLE_SIZE)]
@@ -351,6 +354,7 @@ class App:
         self.plays = 0
         self.frames = 0
         self.colors = False
+        self.kitty = False
         self.recorder = Recorder(sound, record_dir)
         self.notice = ""
         self.notice_tone = 3
@@ -609,21 +613,148 @@ class App:
         self.notice_tone = tone
         self.notice_until = time.time() + seconds
 
+    # -- keyboard protocol --------------------------------------------------
+
+    def _write_tty(self, data):
+        try:
+            os.write(sys.stdout.fileno(), data)
+        except OSError:
+            pass
+
+    def _read_reply(self, budget):
+        """Wait for a keyboard protocol reply, returning its flags or None."""
+        deadline = time.time() + budget
+        buf = b""
+        while time.time() < deadline:
+            match = re.search(rb"\x1b\[\?(\d+)u", buf)
+            if match:
+                return int(match.group(1))
+            ch = self.screen.getch()
+            if 0 <= ch < 256:
+                buf = (buf + bytes((ch,)))[-128:]
+        return None
+
+    def _enable_key_protocol(self):
+        """Ask the terminal to report press, repeat and release events.
+
+        Terminals that implement the kitty keyboard protocol (Ghostty, kitty,
+        WezTerm, iTerm2, foot and others) answer the flags query. Everything
+        else keeps the legacy path, where a fixed gate folds key repeat into
+        a single strike.
+        """
+        self.screen.timeout(20)
+        self._write_tty(b"\x1b[?u")
+        reply = self._read_reply(0.25)
+        if reply is not None:
+            self._write_tty(b"\x1b[>%du\x1b[?u" % KITTY_FLAGS)
+            pushed = self._read_reply(0.25)
+            if pushed is not None and (pushed & 0b1010) == 0b1010:
+                self.kitty = True
+            else:
+                self._write_tty(b"\x1b[<u")
+        self.screen.timeout(33)
+
+    def _collect_sequence(self):
+        data = bytearray((27,))
+        while True:
+            ch = self.screen.getch()
+            if not 0 <= ch < 256:
+                break
+            data.append(ch)
+            if len(data) == 2:
+                if ch not in (ord("["), ord("O")):
+                    break
+            elif len(data) == 3 and ch == ord("["):
+                continue
+            elif 0x40 <= ch <= 0x7E:
+                break
+        return bytes(data)
+
+    @staticmethod
+    def _key_name(code):
+        if 57399 <= code <= 57408:
+            return str(code - 57399)
+        if 48 <= code <= 57:
+            return chr(code)
+        if 97 <= code <= 122:
+            return chr(code)
+        if code == 27:
+            return "escape"
+        return None
+
+    def _parse_sequence(self, data):
+        if data == b"\x1b":
+            return "escape", "press", 0
+        if len(data) < 3 or data[1] != ord("[") or not data.endswith(b"u"):
+            return None, None, 0
+        body = data[2:-1].decode("ascii", "ignore")
+        if not body or body.startswith("?"):
+            return None, None, 0
+        parts = body.split(";")
+        try:
+            code = int(parts[0].split(":", 1)[0])
+        except ValueError:
+            return None, None, 0
+        mods = 0
+        event = "press"
+        if len(parts) > 1:
+            sub = parts[1].split(":")
+            try:
+                mods = max(0, int(sub[0]) - 1)
+            except ValueError:
+                mods = 0
+            if len(sub) > 1 and sub[1]:
+                try:
+                    event = {1: "press", 2: "repeat", 3: "release"}.get(
+                        int(sub[1]), "press"
+                    )
+                except ValueError:
+                    pass
+        key = self._key_name(code)
+        if key is None:
+            return None, None, 0
+        return key, event, mods
+
+    def _read_key(self):
+        ch = self.screen.getch()
+        if ch == -1:
+            return None, None, 0
+        if ch == 27:
+            return self._parse_sequence(self._collect_sequence())
+        if ch == 3:
+            return "c", "press", 4
+        if 0 <= ch < 128:
+            return chr(ch).lower(), "text", 0
+        return None, None, 0
+
     # -- input --------------------------------------------------------------
 
     def handle_input(self, now):
-        ch = self.screen.getch()
-        if ch == -1:
+        key, event, mods = self._read_key()
+        if key is None:
+            return None
+        plain = (mods & ~0xC1) == 0
+        index = KEY_TO_INDEX.get(key)
+        if event == "repeat":
+            if self.kitty and index is not None:
+                self.pressed[index] = now + 0.22
             return True
-        if ch in (ord("q"), ord("Q"), 3):
+        if event == "release":
+            if self.kitty and index is not None:
+                self.pressed.pop(index, None)
+                self.last_hit.pop(index, None)
+            return True
+        if key == "escape":
             return False
-        if ch == 27:
-            return self.screen.getch() != -1
-        if ch in (ord("r"), ord("R")):
+        if key == "q" and plain:
+            return False
+        if key == "c" and (mods & 4):
+            return False
+        if key == "r" and plain:
             self.toggle_recording(now)
             return True
-        if 48 <= ch <= 57:
-            self.hit(chr(ch), now)
+        if index is not None:
+            self.hit(key, now, event == "text")
         return True
 
     def toggle_recording(self, now):
@@ -643,14 +774,19 @@ class App:
             self.recorder.start(now)
             self.set_notice("recording, press r to save", 3, 2.5)
 
-    def hit(self, label, now):
+    def hit(self, label, now, gated=False):
         index = KEY_TO_INDEX.get(label)
         if index is None:
             return
-        if now - self.last_hit.get(index, 0.0) < 0.12:
+        self.pressed[index] = now + 0.22
+        if gated and now - self.last_hit.get(index, 0.0) < HOLD_GATE:
+            # Raw text presses carry no event type, so a held key looks like
+            # a stream of presses. Fold repeats inside the gate into one
+            # strike and keep the highlight lit. Key events with explicit
+            # press/repeat/release types skip this path.
+            self.last_hit[index] = now
             return
         self.last_hit[index] = now
-        self.pressed[index] = now + 0.17
         self.active[index] = now
         self.plays += 1
         self.recorder.add(index, now)
@@ -667,14 +803,26 @@ class App:
             pass
         self.screen.keypad(False)
         self.screen.timeout(33)
-        while True:
-            self.draw()
-            self.screen.refresh()
-            now = time.time()
-            alive = self.handle_input(now)
-            self.frames += 1
-            if not alive or (self.max_frames and self.frames >= self.max_frames):
-                break
+        self._enable_key_protocol()
+        try:
+            while True:
+                self.draw()
+                self.screen.refresh()
+                alive = True
+                for _ in range(64):
+                    result = self.handle_input(time.time())
+                    if result is False:
+                        alive = False
+                        break
+                    if result is None:
+                        break
+                self.frames += 1
+                if not alive or (self.max_frames and self.frames >= self.max_frames):
+                    break
+        finally:
+            if self.kitty:
+                self._write_tty(b"\x1b[<u")
+                self.kitty = False
         if self.recorder.active:
             self.set_notice("saving recording...", 3, 30)
             self.draw()

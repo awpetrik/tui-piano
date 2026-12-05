@@ -56,7 +56,7 @@ python3 piano.py --no-sound
 | `9` | D5 |
 | `0` | E5 |
 
-Pressing a key again before the previous note has faded retriggers it, so notes can overlap. Holding a key relies on the terminal's key repeat.
+Notes can overlap. A held key does not restrike: the note is struck once, and the highlight follows the key until it is released. Terminals that report key releases give exact behavior; elsewhere a short gate folds key repeat into the held note. See [Terminal behavior](#terminal-behavior).
 
 ## Recording
 
@@ -91,7 +91,11 @@ The black keys drawn between the white keys are visual context only. They are no
 
 ## Terminal behavior
 
-The terminal reports key presses, not key releases. The highlight on a key is a 170 ms timer, and sound decay is handled by the audio process. The numpad must send plain digits, which is the default in common terminals. If the terminal sends keypad escape sequences instead, use the top-row number keys.
+Terminals normally report key presses only, and a held key arrives as key repeat. At startup the program asks for the kitty keyboard protocol, which adds press, repeat and release events. Ghostty, kitty, WezTerm, foot and recent iTerm2 support it. With release events, holding a key plays one note, the highlight clears when the key is released, and a deliberate restrike on the same key works immediately.
+
+Terminals without the protocol, Terminal.app among them, keep the fallback: repeats within 200 ms are folded into a single strike. On those terminals a deliberate restrike on the same key needs a gap of at least 200 ms. Different keys are never gated. The capability probe adds at most 250 ms to startup on terminals that do not answer it.
+
+The numpad must send plain digits, which is the default when NumLock is on. If the terminal sends keypad escape sequences instead, use the top-row number keys.
 
 ## Troubleshooting
 
